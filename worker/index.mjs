@@ -19,9 +19,9 @@ function enquiryMail(sender,id,{name,email,hospital,designation,phone,message}){
 
 async function accessToken(env){
   const response=await fetch('https://oauth2.googleapis.com/token',{
-    method:'POST',redirect:'manual',
-    body:new URLSearchParams({grant_type:'refresh_token',client_id:env.GOOGLE_CLIENT_ID,
-      client_secret:env.GOOGLE_CLIENT_SECRET,refresh_token:env.GMAIL_REFRESH_TOKEN})
+    method:'POST',redirect:'manual',signal:AbortSignal.timeout(15000),
+    body:new URLSearchParams({grant_type:'refresh_token',client_id:env.GOOGLE_CLIENT_ID.trim(),
+      client_secret:env.GOOGLE_CLIENT_SECRET.trim(),refresh_token:env.GMAIL_REFRESH_TOKEN.trim()})
   });
   const result=await response.json().catch(()=>({}));
   if(response.ok&&typeof result.access_token==='string')return {token:result.access_token};
@@ -71,49 +71,69 @@ async function receiveDemo(request,env){
     return reply(400,'Enter a phone number with 7 to 15 digits.');
   if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))return reply(400,'Please refresh the form and try again.');
   const details=JSON.stringify({name,email,hospital,designation,phone,message});
+  const pending=()=>reply(503,'Enquiry saved. Delivery is unconfirmed. Please do not resubmit.');
+  const uncertain=()=>env.DB.prepare("UPDATE demo_enquiries SET smtp_state='uncertain' WHERE id=? AND provider_id IS NULL AND smtp_state='sending'").bind(id).run();
+  let claimed=false;
   let recorded=false;
   let stage='save enquiry';
   try{
     stage='save enquiry';
     await env.DB.prepare('INSERT INTO demo_enquiries(id,details) VALUES(?,?) ON CONFLICT(id) DO NOTHING').bind(id,details).run();
-    const saved=await env.DB.prepare('SELECT details,provider_id FROM demo_enquiries WHERE id=?').bind(id).first();
+    const saved=await env.DB.prepare('SELECT details,provider_id,smtp_state FROM demo_enquiries WHERE id=?').bind(id).first();
     if(saved.details!==details)return reply(409,'Please refresh the form and try again.');
     recorded=true;
     if(saved.provider_id)return reply(200,'Sent');
+    if(saved.smtp_state==='sending'){
+      await env.DB.prepare(`UPDATE demo_enquiries SET smtp_state='uncertain'
+        WHERE id=? AND provider_id IS NULL AND smtp_state='sending'
+        AND (sending_at IS NULL OR sending_at < datetime('now','-5 minutes'))`).bind(id).run();
+    }
+    if(saved.smtp_state!=='ready')return pending();
+    const missing=['GMAIL_SENDER_EMAIL','GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET','GMAIL_REFRESH_TOKEN']
+      .filter(key=>typeof env[key]!=='string'||!env[key].trim());
+    if(missing.length){
+      console.warn('Missing Gmail configuration',missing);
+      return reply(503,'Your enquiry is saved. Email service is unavailable.');
+    }
     const sender=env.GMAIL_SENDER_EMAIL?.trim().toLowerCase();
-    if(!sender||!/^\S+@[^\s@]+\.[^\s@]+$/.test(sender)||!env.GOOGLE_CLIENT_ID||!env.GOOGLE_CLIENT_SECRET||!env.GMAIL_REFRESH_TOKEN)
+    if(!sender||!/^\S+@[^\s@]+\.[^\s@]+$/.test(sender))
       return reply(503,'Your enquiry is saved. We could not send the email. Please try again later.');
     const raw=enquiryMail(sender,id,JSON.parse(details));
     stage='get Gmail authorization';
     const auth=await accessToken(env);
     if(!auth.token)return reply(503,'Your enquiry is saved. '+auth.message);
     stage='mark email sending';
-    const claim=await env.DB.prepare("UPDATE demo_enquiries SET smtp_state='sending' WHERE id=? AND provider_id IS NULL AND smtp_state='ready'").bind(id).run();
-    if(!claim.meta.changes)return reply(503,'Your enquiry was recorded. Email confirmation is pending.');
+    const claim=await env.DB.prepare("UPDATE demo_enquiries SET smtp_state='sending',sending_at=CURRENT_TIMESTAMP WHERE id=? AND provider_id IS NULL AND smtp_state='ready'").bind(id).run();
+    if(!claim.meta.changes)return pending();
+    claimed=true;
     stage='send Gmail message';
     const response=await fetch('https://gmail.googleapis.com/gmail/v1/users/'+'me/messages/send',{
-      method:'POST',redirect:'manual',
+      method:'POST',redirect:'manual',signal:AbortSignal.timeout(15000),
       headers:{Authorization:'Bearer '+auth.token,'Content-Type':'application/json'},body:JSON.stringify({raw})
     });
     if(!response.ok){
       const error=await response.json().catch(()=>({}));
       const reason=error.error?.errors?.[0]?.reason||error.error?.status||'unknown';
-      if(response.status<500)await env.DB.prepare("UPDATE demo_enquiries SET smtp_state='ready' WHERE id=?").bind(id).run();
+      if(response.status>=400&&response.status<500&&response.status!==408)await env.DB.prepare("UPDATE demo_enquiries SET smtp_state='ready' WHERE id=?").bind(id).run();
+      else {await uncertain();return pending()}
       return reply(503,'Your enquiry is saved. '+gmailSendError(response.status,reason));
     }
     stage='read Gmail confirmation';
     const result=await response.json();
-    if(typeof result.id!=='string'||!result.id)return reply(503,'Your enquiry was recorded. Email confirmation is pending.');
+    if(typeof result.id!=='string'||!result.id){await uncertain();return pending()}
     stage='save Gmail confirmation';
     await env.DB.prepare("UPDATE demo_enquiries SET provider_id=?,smtp_state='sent' WHERE id=?").bind(result.id,id).run();
     return reply(201,'Sent');
   }catch(error){
     const kind=error instanceof Error?error.name:'UnknownError';
     const cause=error?.cause;
-    const safeMessage=error instanceof Error?error.message.slice(0,80):'';
     const causeName=cause instanceof Error?cause.name:'';
     const causeCode=typeof cause?.code==='string'&&/^[A-Z0-9_]+$/.test(cause.code)?cause.code:'';
-    console.error('Demo email operation failed',stage,kind,causeName,causeCode,safeMessage);
+    console.error('Demo email operation failed',stage,kind,causeName,causeCode);
+    if(claimed){
+      try{await uncertain()}catch{console.error('Could not record uncertain delivery')}
+      return pending();
+    }
     let failure='Email service connection failed.';
     if(causeName==='TimeoutError'||kind==='TimeoutError')failure='Connection to Google timed out.';
     else if(causeCode)failure='Google connection failed ('+causeCode+').';
